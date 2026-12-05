@@ -388,7 +388,7 @@
       pos: new THREE.Vector3(WX / 2, 16, WZ / 2),
       vel: new THREE.Vector3(),
       yaw: 0,
-      pitch: 0,
+      pitch: -0.22,
       onGround: false
     };
 
@@ -463,23 +463,34 @@
     raycaster.far = REACH + 1;
     var CENTER = new THREE.Vector2(0, 0);
 
+    /* normale de la face d'entrée, déduite de la direction du rayon */
+    function faceNormal(d) {
+      var ax = Math.abs(d.x), ay = Math.abs(d.y), az = Math.abs(d.z);
+      if (ay >= ax && ay >= az) return { x: 0, y: d.y > 0 ? -1 : 1, z: 0 };
+      if (ax >= az)             return { x: d.x > 0 ? -1 : 1, y: 0, z: 0 };
+      return { x: 0, y: 0, z: d.z > 0 ? -1 : 1 };
+    }
+
     function castRay() {
       var hits = raycaster.intersectObjects(chunkMeshes, false);
       if (!hits.length) return null;
       var h = hits[0];
       if (h.distance > REACH) return null;
 
-      var d = raycaster.ray.direction;
-      var bx = Math.floor(h.point.x - d.x * 0.02);
-      var by = Math.floor(h.point.y - d.y * 0.02);
-      var bz = Math.floor(h.point.z - d.z * 0.02);
+      var n = faceNormal(raycaster.ray.direction);
+
+      /* demi-bloc vers l'intérieur = le bloc solide touché */
+      var bx = Math.floor(h.point.x - n.x * 0.5);
+      var by = Math.floor(h.point.y - n.y * 0.5);
+      var bz = Math.floor(h.point.z - n.z * 0.5);
+      if (!inB(bx, by, bz)) return null;
       if (getBlock(bx, by, bz) === AIR) return null;
 
       return {
         x: bx, y: by, z: bz,
-        px: Math.floor(h.point.x + d.x * 0.02),
-        py: Math.floor(h.point.y + d.y * 0.02),
-        pz: Math.floor(h.point.z + d.z * 0.02),
+        px: bx + n.x,
+        py: by + n.y,
+        pz: bz + n.z,
         dist: h.distance
       };
     }
@@ -497,6 +508,16 @@
       return castRay();
     }
 
+    var hintTimer = null;
+    function hint(msg) {
+      var el = document.getElementById('tip');
+      if (!el) return;
+      el.textContent = msg;
+      el.style.opacity = '1';
+      if (hintTimer) clearTimeout(hintTimer);
+      hintTimer = setTimeout(function () { el.style.opacity = '0'; }, 2000);
+    }
+
     function breakAt(sx, sy) {
       var h = pick(sx, sy);
       if (!h) return false;
@@ -508,16 +529,16 @@
 
     function placeAt(sx, sy) {
       var h = pick(sx, sy);
-      if (!h) return false;
+      if (!h) { hint('Aucune cible — vise un bloc avec le r\u00e9ticule'); return false; }
 
       var x = h.px, y = h.py, z = h.pz;
-      if (!inB(x, y, z)) return false;
-      if (getBlock(x, y, z) !== AIR) return false;
+      if (!inB(x, y, z)) { hint('Bord du monde'); return false; }
+      if (getBlock(x, y, z) !== AIR) { hint('Case d\u00e9j\u00e0 occup\u00e9e'); return false; }
 
       var p = player.pos;
       if (x + 1 > p.x - PR && x < p.x + PR &&
           z + 1 > p.z - PR && z < p.z + PR &&
-          y + 1 > p.y && y < p.y + PH) return false;
+          y + 1 > p.y && y < p.y + PH) { hint('Trop pr\u00e8s de toi — vise plus loin'); return false; }
 
       setBlock(x, y, z, HOTBAR[sel]);
       return true;
@@ -870,7 +891,7 @@
     /* ================= API DE TEST ================= */
     window.game = {
       ready: true,
-      version: 3,
+      version: 4,
       THREE: THREE,
       scene: scene,
       camera: camera,
@@ -884,6 +905,7 @@
       getBlock: getBlock,
       setBlock: function (x, y, z, v) { return setBlock(x, y, z, v); },
       pick: pick,
+      faceNormal: faceNormal,
       breakAt: function (x, y) { return breakAt(x, y); },
       placeAt: function (x, y) { return placeAt(x, y); },
       selectSlot: selectSlot,
