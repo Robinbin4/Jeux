@@ -57,9 +57,10 @@
     background: rgba(255,255,255,.22); border: 2px solid rgba(255,255,255,.55); }
 
   #tip { position: absolute; left: 50%; top: calc(14px + env(safe-area-inset-top));
-    transform: translateX(-50%); color: #fff; font-size: 11.5px;
-    background: rgba(0,0,0,.34); padding: 7px 13px; border-radius: 20px;
-    white-space: nowrap; transition: opacity .8s; }
+    transform: translateX(-50%); color: #fff; font-size: 12.5px;
+    background: rgba(0,0,0,.42); padding: 8px 15px; border-radius: 20px;
+    white-space: nowrap; transition: opacity .8s; max-width: 92vw; overflow: hidden;
+    text-overflow: ellipsis; }
 
   #fps { position: absolute; left: calc(10px + env(safe-area-inset-left));
     top: calc(10px + env(safe-area-inset-top)); color: #fff; font-size: 10.5px;
@@ -87,6 +88,19 @@
     touch-action: manipulation; }
   #play:disabled { background: #555; }
   #status { font-size: 12px; color: #e8a0a0; max-width: 320px; }
+
+  #testbox { position: fixed; inset: 0; z-index: 40; overflow: auto;
+    background: rgba(8,14,22,.97); color: #fff; padding: 20px 16px 48px;
+    font-size: 13px; line-height: 1.85;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    -webkit-overflow-scrolling: touch; touch-action: pan-y; }
+  #testbox h2 { font-size: 16px; margin-bottom: 12px; letter-spacing: .03em; }
+  #testbox .ok { color: #7fe08a; }
+  #testbox .ko { color: #ff8b8b; }
+  #testbox span { color: #9fb3c6; font-size: 11.5px; }
+  #testbox .sum { margin-top: 16px; padding-top: 12px; font-weight: 700;
+    border-top: 1px solid rgba(255,255,255,.25); }
+  #testbox .hintline { margin-top: 10px; color: #9fb3c6; font-size: 11.5px; }
 </style>
 </head>
 <body>
@@ -261,6 +275,15 @@
 
     var camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.1, 260);
     camera.rotation.order = 'YXZ';
+
+    /* recopie l'état du joueur dans la caméra et force la matrice :
+       sans ça, pick() travaille sur la matrice de l'image précédente. */
+    function syncCamera() {
+      camera.position.set(player.pos.x, player.pos.y + EYE, player.pos.z);
+      camera.rotation.y = player.yaw;
+      camera.rotation.x = player.pitch;
+      camera.updateMatrixWorld();
+    }
 
     var material = new THREE.MeshBasicMaterial({ vertexColors: true });
 
@@ -463,12 +486,22 @@
     raycaster.far = REACH + 1;
     var CENTER = new THREE.Vector2(0, 0);
 
-    /* normale de la face d'entrée, déduite de la direction du rayon */
-    function faceNormal(d) {
-      var ax = Math.abs(d.x), ay = Math.abs(d.y), az = Math.abs(d.z);
-      if (ay >= ax && ay >= az) return { x: 0, y: d.y > 0 ? -1 : 1, z: 0 };
-      if (ax >= az)             return { x: d.x > 0 ? -1 : 1, y: 0, z: 0 };
-      return { x: 0, y: 0, z: d.z > 0 ? -1 : 1 };
+    /* ramène un vecteur quelconque à l'axe dominant, signe conservé */
+    function axisNormal(v) {
+      var ax = Math.abs(v.x), ay = Math.abs(v.y), az = Math.abs(v.z);
+      if (ay >= ax && ay >= az) return { x: 0, y: v.y >= 0 ? 1 : -1, z: 0 };
+      if (ax >= az)             return { x: v.x >= 0 ? 1 : -1, y: 0, z: 0 };
+      return { x: 0, y: 0, z: v.z >= 0 ? 1 : -1 };
+    }
+
+    /* normale de la face réellement touchée.
+       On privilégie la normale du triangle renvoyée par le raycaster
+       (h.face.normal en r128, h.normal selon les versions) ; à défaut,
+       on prend l'axe dominant du rayon, opposé à sa direction. */
+    function faceNormalOf(hit, dir) {
+      var fn = (hit.face && hit.face.normal) || hit.normal;
+      if (fn && (fn.x !== 0 || fn.y !== 0 || fn.z !== 0)) return axisNormal(fn);
+      return axisNormal({ x: -dir.x, y: -dir.y, z: -dir.z });
     }
 
     function castRay() {
@@ -477,20 +510,35 @@
       var h = hits[0];
       if (h.distance > REACH) return null;
 
-      var n = faceNormal(raycaster.ray.direction);
+      var p = h.point;
+      var d = raycaster.ray.direction;
+      var n = faceNormalOf(h, d);
 
-      /* demi-bloc vers l'intérieur = le bloc solide touché */
-      var bx = Math.floor(h.point.x - n.x * 0.5);
-      var by = Math.floor(h.point.y - n.y * 0.5);
-      var bz = Math.floor(h.point.z - n.z * 0.5);
-      if (!inB(bx, by, bz)) return null;
-      if (getBlock(bx, by, bz) === AIR) return null;
+      /* un demi-bloc vers l'intérieur depuis la face = le bloc solide */
+      var bx = Math.floor(p.x - n.x * 0.5);
+      var by = Math.floor(p.y - n.y * 0.5);
+      var bz = Math.floor(p.z - n.z * 0.5);
+
+      if (inB(bx, by, bz) && getBlock(bx, by, bz) !== AIR) {
+        return {
+          x: bx, y: by, z: bz,
+          px: bx + n.x, py: by + n.y, pz: bz + n.z,
+          dist: h.distance
+        };
+      }
+
+      /* filet de sécurité : on avance d'un epsilon le long du rayon */
+      var EPS = 0.03;
+      var ix = Math.floor(p.x + d.x * EPS);
+      var iy = Math.floor(p.y + d.y * EPS);
+      var iz = Math.floor(p.z + d.z * EPS);
+      if (!inB(ix, iy, iz) || getBlock(ix, iy, iz) === AIR) return null;
 
       return {
-        x: bx, y: by, z: bz,
-        px: bx + n.x,
-        py: by + n.y,
-        pz: bz + n.z,
+        x: ix, y: iy, z: iz,
+        px: Math.floor(p.x - d.x * EPS),
+        py: Math.floor(p.y - d.y * EPS),
+        pz: Math.floor(p.z - d.z * EPS),
         dist: h.distance
       };
     }
@@ -515,13 +563,13 @@
       el.textContent = msg;
       el.style.opacity = '1';
       if (hintTimer) clearTimeout(hintTimer);
-      hintTimer = setTimeout(function () { el.style.opacity = '0'; }, 2000);
+      hintTimer = setTimeout(function () { el.style.opacity = '0'; }, 2600);
     }
 
     function breakAt(sx, sy) {
       var h = pick(sx, sy);
-      if (!h) return false;
-      if (h.y <= 0) return false;
+      if (!h) { hint('Rien à casser — vise un bloc avec le réticule'); return false; }
+      if (h.y <= 0) { hint('La roche du fond est incassable'); return false; }
       if (getBlock(h.x, h.y, h.z) === AIR) return false;
       setBlock(h.x, h.y, h.z, AIR);
       return true;
@@ -759,9 +807,7 @@
 
       if (player.pos.y < -4) respawn();
 
-      camera.position.set(player.pos.x, player.pos.y + EYE, player.pos.z);
-      camera.rotation.y = player.yaw;
-      camera.rotation.x = player.pitch;
+      syncCamera();
     }
 
     var frameCount = 0;
@@ -801,6 +847,7 @@
     /* ================= SAUVEGARDE ================= */
     var SAVE_KEY = 'voxel.world.v3';
     var saveTimer = null;
+    var selfTesting = false;
 
     function b64encode(u8) {
       var s = '', i;
@@ -817,11 +864,13 @@
     }
 
     function scheduleSave() {
+      if (selfTesting) return;
       if (saveTimer) return;
       saveTimer = setTimeout(function () { saveTimer = null; saveWorld(); }, 900);
     }
 
     function saveWorld() {
+      if (selfTesting) return;
       try {
         localStorage.setItem(SAVE_KEY + '.meta', JSON.stringify({ w: WX, h: WY, d: WZ, v: 3 }));
         localStorage.setItem(SAVE_KEY, b64encode(blocks));
@@ -865,15 +914,121 @@
       if (document.visibilityState === 'hidden') saveWorld();
     });
 
+    /* ================= AUTOTEST ================= */
+    function runSelfTest() {
+      var lines = [], pass = 0;
+
+      function ok(label, cond, detail) {
+        if (cond) pass++;
+        lines.push('<div class="' + (cond ? 'ok' : 'ko') + '">' +
+          (cond ? '\u2713' : '\u2717') + ' ' + label +
+          (!cond && detail ? ' <span>' + detail + '</span>' : '') + '</div>');
+      }
+
+      var backup = blocks.slice();
+      var oPos = player.pos.clone(), oYaw = player.yaw, oPitch = player.pitch, oSel = sel;
+
+      var aim = function (eyeX, eyeY, eyeZ, yaw, pitch) {
+        player.pos.set(eyeX, eyeY - EYE, eyeZ);
+        player.yaw = yaw;
+        player.pitch = pitch;
+        syncCamera();
+        return pick();
+      };
+
+      var check = function (label, h, bx, by, bz, px, py, pz) {
+        var good = !!(h && h.x === bx && h.y === by && h.z === bz &&
+                          h.px === px && h.py === py && h.pz === pz);
+        var got = h
+          ? ('bloc ' + h.x + ',' + h.y + ',' + h.z + ' \u2192 pose ' + h.px + ',' + h.py + ',' + h.pz)
+          : 'null';
+        ok(label, good, got);
+      };
+
+      var PI = Math.PI;
+
+      selfTesting = true;
+      try {
+        /* monde de test : sol plat 10x10 + un bloc isolé en l'air en (4,3,4) */
+        blocks.fill(0);
+        for (var tx = 0; tx < 10; tx++) {
+          for (var tz = 0; tz < 10; tz++) rawSet(tx, 0, tz, STONE);
+        }
+        rawSet(4, 3, 4, BRICK);
+        rebuildAll();
+
+        check('face haute',  aim(4.5, 6.5, 4.5, 0, -1.52),        4, 3, 4, 4, 4, 4);
+        check('face basse',  aim(4.5, 1.5, 4.5, 0,  1.52),        4, 3, 4, 4, 2, 4);
+        check('face -X',     aim(1.5, 3.5, 4.5, -PI / 2, 0),      4, 3, 4, 3, 3, 4);
+        check('face +X',     aim(7.5, 3.5, 4.5,  PI / 2, 0),      4, 3, 4, 5, 3, 4);
+        check('face +Z',     aim(4.5, 3.5, 7.5, 0, 0),            4, 3, 4, 4, 3, 5);
+        check('face -Z',     aim(4.5, 3.5, 0.5, PI, 0),           4, 3, 4, 4, 3, 3);
+
+        ok('ciel : aucune cible', aim(4.5, 6.5, 4.5, 0, 1.52) === null, 'une cible a \u00e9t\u00e9 trouv\u00e9e');
+
+        /* pose : le bloc doit apparaître dans la case calculée */
+        selectSlot(0);                                  /* DIRT */
+        aim(1.5, 3.5, 4.5, -PI / 2, 0);
+        var placed = placeAt();
+        ok('pose (+) : bloc pos\u00e9 en 3,3,4',
+           placed === true && getBlock(3, 3, 4) === DIRT,
+           'placeAt=' + placed + ' bloc=' + getBlock(3, 3, 4));
+
+        /* pose sans cible : refusée */
+        aim(4.5, 6.5, 4.5, 0, 1.52);
+        ok('pose sans cible : refus\u00e9e', placeAt() === false, 'placeAt a renvoy\u00e9 true');
+
+        /* casse : le bloc visé doit disparaître */
+        aim(4.5, 6.5, 4.5, 0, -1.52);
+        var broke = breakAt();
+        ok('casse (tap) : bloc retir\u00e9',
+           broke === true && getBlock(4, 3, 4) === AIR,
+           'breakAt=' + broke + ' bloc=' + getBlock(4, 3, 4));
+
+        /* casse sans cible : refusée */
+        aim(4.5, 6.5, 4.5, 0, 1.52);
+        ok('casse sans cible : refus\u00e9e', breakAt() === false, 'breakAt a renvoy\u00e9 true');
+
+        /* sauvegarde : encodage puis décodage identiques */
+        var dec = b64decode(b64encode(blocks));
+        var same = dec.length === blocks.length;
+        if (same) {
+          for (var i = 0; i < blocks.length; i++) {
+            if (dec[i] !== blocks[i]) { same = false; break; }
+          }
+        }
+        ok('sauvegarde : encodage/d\u00e9codage', same, 'donn\u00e9es diff\u00e9rentes');
+      } finally {
+        blocks.set(backup);
+        rebuildAll();
+        player.pos.copy(oPos);
+        player.yaw = oYaw;
+        player.pitch = oPitch;
+        selectSlot(oSel);
+        syncCamera();
+        selfTesting = false;
+        updateHighlight();
+      }
+
+      var box = document.createElement('div');
+      box.id = 'testbox';
+      box.innerHTML =
+        '<h2>Autotest \u2014 ' + pass + ' / ' + lines.length + '</h2>' +
+        lines.join('') +
+        '<div class="sum">' +
+        (pass === lines.length ? 'Tout est vert.' : 'Il reste des \u2717 \u00e0 corriger.') +
+        '</div>' +
+        '<div class="hintline">Recharge la page sans ?test=1 pour jouer.</div>';
+      document.body.appendChild(box);
+    }
+
     /* ================= DÉMARRAGE ================= */
     var restored = loadWorld();
     if (!restored) generate();
     rebuildAll();
     respawn();
 
-    camera.position.set(player.pos.x, player.pos.y + EYE, player.pos.z);
-    camera.rotation.y = player.yaw;
-    camera.rotation.x = player.pitch;
+    syncCamera();
     renderer.render(scene, camera);
 
     var tipEl = document.getElementById('tip');
@@ -891,7 +1046,7 @@
     /* ================= API DE TEST ================= */
     window.game = {
       ready: true,
-      version: 4,
+      version: 5,
       THREE: THREE,
       scene: scene,
       camera: camera,
@@ -905,7 +1060,7 @@
       getBlock: getBlock,
       setBlock: function (x, y, z, v) { return setBlock(x, y, z, v); },
       pick: pick,
-      faceNormal: faceNormal,
+      faceNormal: faceNormalOf,
       breakAt: function (x, y) { return breakAt(x, y); },
       placeAt: function (x, y) { return placeAt(x, y); },
       selectSlot: selectSlot,
@@ -913,10 +1068,13 @@
       spawnPoint: spawnPoint,
       save: saveWorld,
       reset: resetWorld,
+      syncCamera: syncCamera,
+      selfTest: runSelfTest,
       start: function () {
         running = true;
         document.getElementById('overlay').classList.add('hidden');
         last = performance.now();
+        syncCamera();
       },
       stop: function () { running = false; },
       state: function () {
@@ -951,6 +1109,15 @@
       },
       look: function (yaw, pitch) { player.yaw = yaw; player.pitch = pitch; }
     };
+
+    /* ?test=1 dans l'URL : lance la batterie de vérifications */
+    if (window.location.search.indexOf('test=1') !== -1) {
+      try {
+        runSelfTest();
+      } catch (e) {
+        statusEl.textContent = 'Autotest interrompu : ' + (e && e.message ? e.message : String(e));
+      }
+    }
   }
 })();
 </script>
